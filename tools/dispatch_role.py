@@ -1580,6 +1580,7 @@ def _bind_prompt(prompt: str, role: str, deliverable: Path | None, target: Path 
         parts.append("[结构判据] 交付物须通过 validate_schema.py：Front Matter 字段合规，且正文含本类型"
                      "要求的章节（调研四段式并标注带链接的一手信源；方案含边界与替代方案对比；报告含"
                      "检查对象/证据/结论/未覆盖范围）。")
+    parts.append("[规范契约] 遵循工作区简明表达准则：严禁生硬机翻（如夹具/载荷）、时髦黑话与臆想过度兜底；先结论后依据，直陈核心事实与动作。")
     return "\n\n".join(parts)
 
 

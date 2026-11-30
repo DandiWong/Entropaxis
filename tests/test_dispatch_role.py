@@ -1718,6 +1718,7 @@ class BindPromptTests(TestCase):
             out = Path(d) / "05_审计报告.md"
             fresh = dr._bind_prompt("p", "Reviewer", out, None, Path(d))
             self.assertNotIn("原地更新", fresh)
+            self.assertIn("[规范契约]", fresh)
             out.write_text("---\n---\n", encoding="utf-8")
             again = dr._bind_prompt("p", "Reviewer", out, None, Path(d))
             self.assertIn("原地更新", again)
