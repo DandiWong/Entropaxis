@@ -20,8 +20,8 @@ command_profiles:
   researcher-1: {agent: agy, model: gemini-3.8-flash}
   researcher-2: {agent: omp, model: minimax-code-cn/MiniMax-M3}
   designer-1: {agent: omp, model: openai-codex/gpt-6.1-sol}
-  builder-1: {agent: omp, model: stepfun/step-5-preview}
-  builder-2: {agent: omp, model: zhipu-coding-plan/glm-5.3}
+  builder-1: {agent: omp, model: zhipu-coding-plan/glm-5.3}
+  builder-2: {agent: omp, model: xai-oauth/grok-4.7}
   reviewer-1: {agent: omp, model: openai-codex/gpt-6.1-sol}
   reviewer-2: {agent: omp, model: zhipu-coding-plan/glm-5.3}
   maintainer-1: {agent: omp, model: openai-codex/gpt-6.1-sol}
