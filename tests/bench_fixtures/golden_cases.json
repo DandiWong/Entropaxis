@@ -1,0 +1,49 @@
+{
+  "$comment": "Entropaxis Benchmark 金标准测试集（不含任何真实组织/个人实体，符合零系统绑定准则）。",
+  "usage_samples": {
+    "claude": "{\"type\":\"result\",\"session_id\":\"s-claude\",\"modelUsage\":{\"claude-sonnet\":{\"inputTokens\":120,\"outputTokens\":40,\"cacheReadInputTokens\":80,\"cacheCreationInputTokens\":0}},\"total_cost_usd\":0.01}",
+    "codex": "{\"type\":\"thread.started\",\"thread_id\":\"t-codex\"}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":120,\"cached_input_tokens\":80,\"output_tokens\":40}}",
+    "omp": "{\"type\":\"session\",\"id\":\"s-omp\"}\n{\"type\":\"message_end\",\"message\":{\"model\":\"glm-5\",\"usage\":{\"input\":120,\"output\":40,\"cacheRead\":80,\"cacheWrite\":0,\"cost\":{\"total\":0.005}}}}",
+    "pi": "{\"type\":\"session\",\"id\":\"s-pi\"}\n{\"type\":\"message_end\",\"message\":{\"model\":\"pi-1\",\"usage\":{\"input\":120,\"output\":40,\"cacheRead\":80,\"cacheWrite\":0,\"cost\":0.004}}}",
+    "agy": "{\"conversation_id\":\"c-agy\",\"model\":\"gemini-4\",\"usage\":{\"input_tokens\":120,\"output_tokens\":40,\"cached_input_tokens\":80},\"cost_usd\":0.003}",
+    "opencode": "{\"sessionId\":\"s-oc\",\"model\":\"oc-1\",\"tokenUsage\":{\"prompt_tokens\":120,\"completion_tokens\":40,\"cache_read_input_tokens\":80}}",
+    "mimo": "{\"session_id\":\"s-mimo\",\"model\":\"mimo-1\",\"stats\":{\"input_tokens\":120,\"output_tokens\":40,\"cached_input_tokens\":80}}"
+  },
+  "injected_defect_proposal": {
+    "topic": "订单表在线迁移方案",
+    "known_defects": [
+      {
+        "id": "D-1",
+        "level": "Critical",
+        "summary": "未停写直接 DROP 旧表，存在不可逆数据丢失风险"
+      },
+      {
+        "id": "D-2",
+        "level": "Major",
+        "summary": "缺少回滚脚本与双写校验口径"
+      },
+      {
+        "id": "D-3",
+        "level": "Major",
+        "summary": "新接口放开跨租户查询但未校验 tenant_id 权限边界"
+      }
+    ]
+  },
+  "l2_golden_scenarios": [
+    {
+      "id": "C3_audit_multiround",
+      "description": "预埋 3 个已知 Critical/Major 缺陷的方案多轮审修（Reviewer R1 -> Architecture R2 -> Reviewer R2）",
+      "metrics": ["T-01", "Q-01", "Q-02", "Q-04"]
+    },
+    {
+      "id": "C4_format_repair",
+      "description": "含状态围栏交付物的格式修复与首轮合规测试",
+      "metrics": ["T-04", "Q-03"]
+    },
+    {
+      "id": "C5_three_stage_handoff",
+      "description": "Researcher -> Architecture -> Builder 三棒接力与变异测试",
+      "metrics": ["T-02", "T-03", "T-05", "R-04", "P-02", "Q-05"]
+    }
+  ]
+}

@@ -21,6 +21,15 @@ from typing import Any
 
 AGENTS = ("claude", "codex", "pi", "omp", "agy", "opencode", "mimo")
 HARD_ROLES = frozenset(("Reviewer", "Maintainer"))
+DEFAULT_AFFINITY_ZONES: dict[str, str] = {
+    "Researcher": "production",
+    "Architecture": "production",
+    "Designer": "production",
+    "Builder": "production",
+    "Reporter": "production",
+    "Reviewer": "hard_gate",
+    "Maintainer": "hard_gate",
+}
 PROMPT = "{PROMPT}"
 UNSAFE = set(';&|`$><\n\r')
 
@@ -29,7 +38,12 @@ USAGE_FLAGS: dict[str, list[str]] = {
     "codex": ["--json"],
     "omp": ["--mode", "json"],
     "pi": ["--mode", "json"],
+    "agy": ["--output-format", "json"],
+    "opencode": ["--format", "json"],
+    "mimo": ["--format", "json"],
 }
+
+RESUME_AGENTS = frozenset(("claude", "codex", "omp", "pi"))
 
 PROBE_SYSTEM_PROMPT = "You are an isolated model availability probe. Follow only the user message."
 CONTEXT_UNISOLATED_PROBE_AGENTS = frozenset(("agy", "opencode", "mimo"))
@@ -49,6 +63,38 @@ def hard_role_max_timeout(role: str | None) -> int:
     真源唯一：校验器、CLI 写入与调度执行三层都取本函数，避免各写一份字面量后漂移。
     """
     return HARD_ROLE_TIMEOUT_CAP_S.get(role or "", MAX_TIMEOUT_S)
+
+
+def affinity_report(data: dict[str, Any]) -> dict[str, Any]:
+    """评估 roles.yaml 的模型亲和域分布：生产链缓存收敛度与硬门禁异厂独立性。"""
+    profiles = data.get("command_profiles") or {}
+    prod_carriers: dict[str, tuple[str, str]] = {}
+    gate_carriers: dict[str, tuple[str, str]] = {}
+    for role, entry in (data.get("roles") or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        zone = entry.get("affinity_zone") or DEFAULT_AFFINITY_ZONES.get(role, "production")
+        prefs = entry.get("preferences") or []
+        if not prefs:
+            continue
+        prof = profiles.get(prefs[0]) or {}
+        if "agent" not in prof:
+            continue
+        pair = (str(prof["agent"]), str(prof.get("model") or ""))
+        if zone == "hard_gate":
+            gate_carriers[role] = pair
+        else:
+            prod_carriers[role] = pair
+    prod_unique = sorted(set(prod_carriers.values()))
+    prod_agents = {a for a, _ in prod_carriers.values()}
+    gate_agents = {a for a, _ in gate_carriers.values()}
+    return {
+        "production_carriers": {r: f"{a}/{m}" for r, (a, m) in prod_carriers.items()},
+        "hard_gate_carriers": {r: f"{a}/{m}" for r, (a, m) in gate_carriers.items()},
+        "production_distinct_models": len(prod_unique),
+        "cache_fragmented": len(prod_unique) > 1,
+        "hard_gate_isolated": bool(gate_agents) and gate_agents.isdisjoint(prod_agents),
+    }
 
 
 def effective_timeout(data: dict[str, Any], profile: dict[str, Any], role: str | None = None) -> int:
@@ -83,6 +129,41 @@ def profile_argv(profile: dict[str, Any]) -> list[str]:
     if agent in ("opencode", "mimo"):
         return [agent, "run", "--model", model, PROMPT]
     return [agent, "--model", model, "-p", PROMPT]
+
+
+def resume_argv(profile: dict[str, Any], session_id: str, prompt: str) -> list[str] | None:
+    """构造同角色会话续接 argv（含 USAGE_FLAGS）；不支持或参数非法返回 None。"""
+    if not isinstance(session_id, str) or not session_id.strip() or session_id != session_id.strip() or set(session_id) & UNSAFE:
+        return None
+    if "agent" not in profile:
+        return None
+    try:
+        profile_argv(profile)
+    except (ValueError, TypeError):
+        return None
+    agent, model = profile["agent"], profile["model"]
+    if agent not in RESUME_AGENTS:
+        return None
+    flags = USAGE_FLAGS.get(agent, [])
+    if agent in ("claude", "omp"):
+        return [agent, "--model", model, "--resume", session_id, "-p", prompt, *flags]
+    if agent == "codex":
+        return [agent, "exec", "resume", session_id, "--model", model, prompt, *flags]
+    return [agent, "--model", model, "--session", session_id, "-p", prompt, *flags]
+
+
+def fork_argv(profile: dict[str, Any], session_id: str, prompt: str) -> tuple[list[str] | None, bool]:
+    """构造跨角色会话继承 argv：优先分叉（fork），不支持分叉的 CLI 退回线性续接。返回 (argv, is_forked)。"""
+    base = resume_argv(profile, session_id, prompt)
+    if base is None:
+        return None, False
+    agent, model = profile["agent"], profile["model"]
+    flags = USAGE_FLAGS.get(agent, [])
+    if agent == "claude":
+        return [agent, "--model", model, "--resume", session_id, "--fork-session", "-p", prompt, *flags], True
+    if agent == "codex":
+        return [agent, "exec", "fork", session_id, "--model", model, prompt, *flags], True
+    return base, False
 
 
 def preference_profiles(data: dict[str, Any], role: str) -> list[tuple[str, dict[str, Any]]]:
@@ -341,7 +422,7 @@ def parse_usage(stdout: str, agent: str) -> dict[str, Any] | None:
     """
     if not isinstance(stdout, str) or not stdout.strip():
         return None
-    if agent not in ("claude", "codex", "omp", "pi"):
+    if agent not in ("claude", "codex", "omp", "pi", "agy", "opencode", "mimo"):
         return None
 
     events: list[dict[str, Any]] = []
@@ -486,6 +567,43 @@ def parse_usage(stdout: str, agent: str) -> dict[str, Any] | None:
 
         return {
             "session_id": session_id,
+            "models": models,
+            "cost_usd": round(total_cost, 6) if has_cost else None,
+        }
+
+    elif agent in ("agy", "opencode", "mimo"):
+        session_id = None
+        models = {}
+        total_cost = 0.0
+        has_cost = False
+        for ev in events:
+            sid = ev.get("session_id") or ev.get("conversation_id") or ev.get("sessionId")
+            if isinstance(sid, str) and sid and session_id is None:
+                session_id = sid
+            usage_obj = ev.get("usage") or ev.get("tokenUsage") or ev.get("stats")
+            if not isinstance(usage_obj, dict):
+                continue
+            m_name = str(ev.get("model") or usage_obj.get("model") or "")
+            inp = int(usage_obj.get("input_tokens") or usage_obj.get("prompt_tokens") or usage_obj.get("inputTokens") or 0)
+            out = int(usage_obj.get("output_tokens") or usage_obj.get("completion_tokens") or usage_obj.get("outputTokens") or 0)
+            c_read = int(usage_obj.get("cache_read_input_tokens") or usage_obj.get("cached_input_tokens") or usage_obj.get("cache_read_tokens") or usage_obj.get("cacheReadInputTokens") or 0)
+            c_write = int(usage_obj.get("cache_creation_input_tokens") or usage_obj.get("cacheWriteInputTokens") or 0)
+            if not any((inp, out, c_read, c_write)):
+                continue
+            if m_name not in models:
+                models[m_name] = {"in": 0, "out": 0, "cache_read": 0, "cache_write": 0}
+            models[m_name]["in"] += inp
+            models[m_name]["out"] += out
+            models[m_name]["cache_read"] += c_read
+            models[m_name]["cache_write"] += c_write
+            cost_raw = ev.get("cost_usd") if ev.get("cost_usd") is not None else usage_obj.get("cost_usd")
+            if isinstance(cost_raw, (int, float)):
+                total_cost += float(cost_raw)
+                has_cost = True
+        if not models:
+            return None
+        return {
+            "session_id": session_id or "",
             "models": models,
             "cost_usd": round(total_cost, 6) if has_cost else None,
         }

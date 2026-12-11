@@ -66,6 +66,8 @@ ACTIVE_CONFIG: Path | None = None  # 测试注入点；生产环境留空用 ROL
 SCHEMA_DIR = SYSTEM_ROOT / "schemas"
 
 HARD_ROLES = role_preferences.HARD_ROLES
+READONLY_ROLES = frozenset(("Researcher", "Reviewer", "Maintainer"))
+RISK_TIERS = ("light", "standard", "hard_gate")
 ALL_ROLES = ("Architecture", "Researcher", "Designer", "Builder", "Reviewer", "Maintainer", "Reporter")
 SCHED_STATES = ("pending", "running", "succeeded", "failed", "blocked")
 FAILURE_CODES = ("UNCONFIGURED", "SUBAGENT_AUTO", "NOT_EXECUTABLE", "TIMEOUT", "NO_VALID_OUTPUT", "CHAIN_EXHAUSTED", "VERIFY_FAILED")
@@ -240,7 +242,8 @@ def validate_manifest(man: dict[str, Any]) -> list[str]:
             errs.append(f"{where} 非对象")
             continue
         a_allowed = {"assignment_id", "role", "command_profile", "target_path", "target_sha256", "deliverable",
-                     "deliverable_ref", "verify_profile", "status", "attempts", "deliverable_sha256"}
+                     "deliverable_ref", "verify_profile", "status", "attempts", "deliverable_sha256",
+                     "carrier_session_id", "carrier_session_profile", "parent_session_id", "target_digests", "depends_on"}
         for k in a:
             if k not in a_allowed:
                 errs.append(f"{where} 未知字段: {k}")
@@ -261,6 +264,13 @@ def validate_manifest(man: dict[str, Any]) -> list[str]:
         ids.add(aid)
         if a.get("target_sha256") and not re.fullmatch(r"[0-9a-f]{64}", str(a["target_sha256"])):
             errs.append(f"{where} target_sha256 非 64 位十六进制")
+        if a.get("target_digests") is not None:
+            if not isinstance(a["target_digests"], dict):
+                errs.append(f"{where} target_digests 须为对象")
+            else:
+                for tk, tv in a["target_digests"].items():
+                    if not re.fullmatch(r"[0-9a-f]{64}", str(tv)):
+                        errs.append(f"{where} target_digests[{tk!r}] 非 64 位十六进制")
         if a.get("status") == "succeeded" and a.get("deliverable") and not a.get("deliverable_sha256"):
             errs.append(f"{where} succeeded 必须携带 deliverable_sha256")
         for j, att in enumerate(a.get("attempts") or []):
@@ -411,7 +421,13 @@ def _tier3_default_chain(role: str, config: dict[str, Any]) -> tuple[str, list[d
     return (names[0], chain) if chain else ("UNCONFIGURED", [])
 
 
-def build_argv(profile: dict[str, Any], prompt: str) -> list[str] | None:
+def build_argv(profile: dict[str, Any], prompt: str, resume_session_id: str | None = None,
+               prefer_fork: bool = False) -> list[str] | None:
+    if resume_session_id:
+        if prefer_fork:
+            argv, _ = role_preferences.fork_argv(profile, resume_session_id, prompt)
+            return argv
+        return role_preferences.resume_argv(profile, resume_session_id, prompt)
     try:
         argv = role_preferences.profile_argv(profile)
     except (ValueError, TypeError):
@@ -442,7 +458,13 @@ STATE_FENCE = "deliverable-state"
 _FENCE_RE = re.compile(r"```" + STATE_FENCE + r"\n(.*?)\n```", re.DOTALL)
 FENCE_TEMPLATE = (
     '```' + STATE_FENCE + '\n{\n  "role": "<角色>",\n  "outputs": ["<本次产出的文件相对路径>"],\n'
-    '  "self_check": ["<已自检项>"]\n}\n```'
+    '  "self_check": ["<已自检项>"],\n'
+    '  "handoff": {\n'
+    '    "key_decisions": ["<已定决策>"],\n'
+    '    "rejected_alternatives": ["<已排除方案及原因>"],\n'
+    '    "touched_files": ["<关键文件:行号>"],\n'
+    '    "open_risks": ["<未决风险>"]\n'
+    '  }\n}\n```'
 )
 
 # 七角色 × 成功判据的穷尽映射。缺映射即 fail-closed——此前 Maintainer 未被任何形态
@@ -966,10 +988,108 @@ def _timeout_error(profile: dict[str, Any], role: str | None) -> str | None:
     return None
 
 
+def _format_repair_prompt(deliverable: Path, reasons: list[str]) -> str:
+    """构造同会话格式修复增量提示词：只修契约问题，不重写正文。"""
+    issues_text = "\n".join(f"- {r}" for r in reasons[:8])
+    return (
+        f"[契约局部修复] 你刚才产出的交付物 {deliverable} 未通过格式/围栏校验：\n"
+        f"{issues_text}\n\n"
+        "请仅在既有文件上原地补齐/修正上述结构或围栏问题，保留已有分析与正文内容，不要重写全文或另存副本。"
+    )
+
+
+def _find_saved_session(cwd: Path, role: str, assignment_id: str) -> tuple[str, str] | None:
+    """从当前胶囊/workers.yaml 读取同角色、同 assignment_id 的已存 (session_id, profile)。"""
+    _, archive, man = find_manifest(cwd)
+    if archive is None or not isinstance(man, dict):
+        return None
+    for item in man.get("assignments") or []:
+        if item.get("assignment_id") == assignment_id and item.get("role") == role:
+            sid = item.get("carrier_session_id")
+            prof = item.get("carrier_session_profile")
+            if isinstance(sid, str) and sid and isinstance(prof, str) and prof:
+                return sid, prof
+    return None
+
+
+def _find_upstream_session(cwd: Path, assignment_id: str, config: dict[str, Any]) -> dict[str, Any]:
+    """按上游 assignment_id 读取其角色、会话 ID 与 (agent, model) 载体对，供 --inherit-from 核验。"""
+    _, archive, man = find_manifest(cwd)
+    if archive is None or not isinstance(man, dict):
+        raise UsageError(f"--inherit-from 未找到活跃指派档案: {assignment_id}", "确认当前目录存在含 roles_manifest 的 capsule.yaml 或 workers.yaml")
+    item = next((a for a in (man.get("assignments") or []) if a.get("assignment_id") == assignment_id), None)
+    if item is None:
+        raise UsageError(f"--inherit-from 指定的上游 assignment_id 不存在: {assignment_id}", "先运行 dispatch_role.py resolve 查看可用 assignment_id")
+    sid = item.get("carrier_session_id")
+    prof_name = item.get("carrier_session_profile")
+    prof = (config.get("command_profiles") or {}).get(prof_name or "") or {}
+    pair = (prof.get("agent"), prof.get("model")) if "agent" in prof else None
+    return {
+        "assignment_id": assignment_id,
+        "role": item.get("role") or "",
+        "session_id": sid if isinstance(sid, str) and sid else None,
+        "profile": prof_name if isinstance(prof_name, str) and prof_name else None,
+        "carrier_pair": pair,
+    }
+
+
+def _readonly_tampered(before: dict[str, str], cwd: Path, deliverable: Path) -> list[str]:
+    """只读/审计角色执行后检测是否越界改写或删除了非交付物文件。"""
+    deliv_res = deliverable.resolve()
+    changed = _tampered_paths(before, cwd)
+    violations: list[str] = []
+    for entry in changed:
+        rel = entry.removesuffix("（已删除）")
+        p = (cwd / rel).resolve()
+        if p == deliv_res or (deliv_res.is_dir() and _within(p, deliv_res)):
+            continue
+        violations.append(entry)
+    return violations
+
+
+def _create_worktree(cwd: Path, dispatch_id: str) -> tuple[Path, Path, Path]:
+    """为代码型角色创建隔离的 detached git worktree，返回 (repo_root, wt_root, exec_cwd)。"""
+    if shutil.which("git") is None:
+        raise UsageError("未找到 git 命令，无法创建隔离 worktree", "先安装 git（macOS: xcode-select --install）后重试")
+    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], cwd=str(cwd), capture_output=True, text=True, timeout=15)
+    if top.returncode != 0 or not top.stdout.strip():
+        raise UsageError(f"--worktree 需要位于 git 仓库内: {cwd}", "在 git 仓库目录下使用 --worktree，或去掉该参数")
+    repo_root = Path(top.stdout.strip()).resolve()
+    try:
+        rel_cwd = cwd.resolve().relative_to(repo_root)
+    except ValueError:
+        rel_cwd = Path(".")
+    wt_root = Path(tempfile.gettempdir()).resolve() / f"entropaxis-wt-{dispatch_id[:12]}"
+    add = subprocess.run(
+        ["git", "worktree", "add", "--detach", str(wt_root), "HEAD"],
+        cwd=str(repo_root), capture_output=True, text=True, timeout=30,
+    )
+    if add.returncode != 0:
+        raise UsageError(f"创建 git worktree 失败: {(add.stderr or add.stdout).strip()[:200]}",
+                         "确认仓库至少有一次提交且 worktree 路径未冲突")
+    return repo_root, wt_root, (wt_root / rel_cwd).resolve()
+
+
+def _remove_worktree(repo_root: Path, wt_root: Path) -> None:
+    """尽力清理隔离 worktree；失败不掩盖主流程结果。"""
+    try:
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(wt_root)],
+            cwd=str(repo_root), capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if wt_root.exists():
+        shutil.rmtree(wt_root, ignore_errors=True)
+
+
 def execute_chain(chain: list[dict[str, Any]], prompt: str, cwd: Path, deliverable: Path,
                   role: str | None = None,
                   dispatch_id: str = "",
-                  capsule: Path | None = None) -> tuple[str, list[dict[str, Any]], bool]:
+                  capsule: Path | None = None,
+                  resume_session: tuple[str, str] | None = None,
+                  readonly_guard: bool = False,
+                  inherit_session: dict[str, Any] | None = None) -> tuple[str, list[dict[str, Any]], bool]:
     """执行备选链，返回 (聚合失败码, attempts, succeeded)。
 
     `dispatch_id` 是 run 级调度 ID（Tech-176 T10）：一次 run 的所有 attempt 共用它，
@@ -977,6 +1097,8 @@ def execute_chain(chain: list[dict[str, Any]], prompt: str, cwd: Path, deliverab
     缺省时自取 uuid4——直接调用 `execute_chain` 的调用方（测试、脚本）不因此失去唯一性。
     `capsule` 是本次 run 实际使用的胶囊目录（Tech-175 M0，Q-4）：只作 run 文件的
     `capsule` 字段，不参与交付物判据，也不从 cwd 或路径反推；为 None 时写 null。
+    `resume_session` 为 `(session_id, profile_name)`：仅当当前链条条目的 profile 名与
+    之精确匹配且该 agent 支持续接时，以 `--resume` 方式复用该会话（同角色多轮 Cache 复用）。
     """
     run_id = dispatch_id or uuid.uuid4().hex
     invalid = [(prof, _timeout_error(prof, role)) for prof in chain]
@@ -996,7 +1118,25 @@ def execute_chain(chain: list[dict[str, Any]], prompt: str, cwd: Path, deliverab
     for ordinal_no, prof in enumerate(chain, start=1):
         started = _now_iso()
         ordinal = {"preference_number": prof["preference_number"]} if "preference_number" in prof else {}
-        argv = build_argv(prof, prompt)
+        resumed_sid: str | None = None
+        forked = False
+        inherited_parent_sid: str | None = None
+        argv: list[str] | None = None
+        if resume_session and resume_session[1] == prof["name"]:
+            argv = build_argv(prof, prompt, resume_session_id=resume_session[0])
+            if argv is not None:
+                resumed_sid = resume_session[0]
+        elif inherit_session and inherit_session.get("session_id"):
+            prof_pair = (prof.get("agent"), prof.get("model")) if "agent" in prof else None
+            if prof_pair is not None and prof_pair == inherit_session.get("carrier_pair"):
+                f_argv, is_forked = role_preferences.fork_argv(prof, inherit_session["session_id"], prompt)
+                if f_argv is not None:
+                    argv = f_argv
+                    resumed_sid = inherit_session["session_id"]
+                    inherited_parent_sid = inherit_session["session_id"]
+                    forked = is_forked
+        if argv is None:
+            argv = build_argv(prof, prompt)
         if argv is None:
             attempts.append({**ordinal, "profile": prof["name"], "argv_sha256": _sha256_str(json.dumps(prof)), "started_at": started,
                              "ended_at": _now_iso(), "failure_code": "NOT_EXECUTABLE", "detail": "argv 缺 {PROMPT} 占位符或含 shell 元字符"})
@@ -1025,6 +1165,11 @@ def execute_chain(chain: list[dict[str, Any]], prompt: str, cwd: Path, deliverab
                "cwd": str(cwd), "deliverable": str(deliverable)})
         produces_file = deliverable != cwd
         before = _sha256_path(deliverable) if produces_file and deliverable.exists() else None
+        ro_before = (
+            _source_fingerprints(cwd)
+            if (produces_file and role in READONLY_ROLES and (readonly_guard or (cwd / "capsule.yaml").is_file()))
+            else None
+        )
         _write_run_file(run_id, {
             "dispatch_id": run_id,
             "attempt_number": ordinal_no,
@@ -1068,6 +1213,11 @@ def execute_chain(chain: list[dict[str, Any]], prompt: str, cwd: Path, deliverab
             reasons = [] if skip_criteria else (
                 ["交付物未被本次调用写出或改写（沿用既有文件不构成本轮产出）"] if unchanged
                 else _deliverable_issues(deliverable, role))
+            ro_violations: list[str] = []
+            if proc.returncode == 0 and ro_before is not None:
+                ro_violations = _readonly_tampered(ro_before, cwd, deliverable)
+                if ro_violations:
+                    reasons.insert(0, f"只读/审计角色越界修改非交付物文件: {', '.join(ro_violations[:8])}")
             ok = proc.returncode == 0 and not reasons
             code = "" if ok else ("NO_VALID_OUTPUT" if proc.returncode == 0 else "CHAIN_EXHAUSTED")
             usage = None
@@ -1081,6 +1231,7 @@ def execute_chain(chain: list[dict[str, Any]], prompt: str, cwd: Path, deliverab
                    "deliverable": str(deliverable), "deliverable_valid": not reasons,
                    # 判据不合格要说出是哪一条：只报 NO_VALID_OUTPUT 会让人以为是模型不行
                    "criteria_issues": reasons[:8] or None,
+                   "resumed_session_id": resumed_sid,
                    "failure_code": code or None, "usage": usage, "stdout_tail": (proc.stdout or "")[-600:],
                    "stderr_tail": (proc.stderr or "")[-600:]})
             if ok:
@@ -1091,13 +1242,75 @@ def execute_chain(chain: list[dict[str, Any]], prompt: str, cwd: Path, deliverab
                 # 与 duration_s（4.4.3 判定 5 / AC-8）。未执行的 attempt 不写这三项。
                 attempts.append({**ordinal, "dispatch_id": run_id, "profile": prof["name"], "argv_sha256": _sha256_str(json.dumps(argv)), "started_at": started,
                                  "ended_at": ended, "exit_code": 0, "duration_s": round(time.time() - t0, 1), "report_sha256": _sha256_path(deliverable),
+                                 **({"resumed_session_id": resumed_sid} if resumed_sid else {}),
+                                 **({"parent_session_id": inherited_parent_sid, "forked": forked} if inherited_parent_sid else {}),
                                  "usage": usage if usage is not None else "unknown"})
                 return "", attempts, True
             attempts.append({**ordinal, "dispatch_id": run_id, "profile": prof["name"], "argv_sha256": _sha256_str(json.dumps(argv)), "started_at": started,
                              "ended_at": ended, "exit_code": proc.returncode, "failure_code": code,
                              "duration_s": round(time.time() - t0, 1),
                              "detail": ("；".join(reasons) or (proc.stderr or ""))[-400:],
+                             **({"resumed_session_id": resumed_sid} if resumed_sid else {}),
                              "usage": usage if usage is not None else "unknown"})
+            # P0：同会话契约局部修复——进程正常退出、交付物已改写、仅因格式/围栏未过判据，
+            # 且拿到了有效 session_id 时，在原会话追加 1 轮增量修复，避免整段推理重做或降级次优模型。
+            repair_sid = usage.get("session_id") if isinstance(usage, dict) else None
+            if (code == "NO_VALID_OUTPUT" and produces_file and not unchanged and reasons and not ro_violations
+                    and isinstance(repair_sid, str) and repair_sid):
+                repair_prompt = _format_repair_prompt(deliverable, reasons)
+                repair_argv = build_argv(prof, repair_prompt, resume_session_id=repair_sid)
+                if repair_argv is not None:
+                    r_started = _now_iso()
+                    r_t0 = time.time()
+                    r_before = _sha256_path(deliverable) if deliverable.exists() else None
+                    try:
+                        r_proc = subprocess.run([exe, *repair_argv[1:]], cwd=str(cwd), capture_output=True, text=True,
+                                                stdin=subprocess.DEVNULL, timeout=prof["timeout_s"])
+                        r_ended = _now_iso()
+                        r_unchanged = r_proc.returncode == 0 and (not deliverable.exists() or _sha256_path(deliverable) == r_before)
+                        if r_proc.returncode == 0 and not r_unchanged:
+                            stamp_carrier(deliverable, prof["name"],
+                                          " ".join(role_preferences.profile_argv_safe(prof)) or prof["name"],
+                                          "", audit=(role == "Reviewer"), receipt_id="")
+                        r_reasons = (["交付物未被本次修复改写"] if r_unchanged
+                                     else _deliverable_issues(deliverable, role))
+                        r_ok = r_proc.returncode == 0 and not r_reasons
+                        r_code = "" if r_ok else ("NO_VALID_OUTPUT" if r_proc.returncode == 0 else "CHAIN_EXHAUSTED")
+                        r_usage = None
+                        if "agent" in prof:
+                            try:
+                                r_usage = role_preferences.parse_usage(r_proc.stdout or "", prof.get("agent"))
+                            except Exception:
+                                r_usage = None
+                        trace({**ordinal, "dispatch_id": f"{attempt_id}.repair", "role": role, "profile": prof["name"],
+                               "argv": repair_argv, "cwd": str(cwd), "executed": True, "exit_code": r_proc.returncode,
+                               "duration_s": round(time.time() - r_t0, 1), "deliverable": str(deliverable),
+                               "deliverable_valid": not r_reasons, "criteria_issues": r_reasons[:8] or None,
+                               "resumed_session_id": repair_sid, "repair": True,
+                               "failure_code": r_code or None, "usage": r_usage})
+                        if r_ok:
+                            if role == "Reviewer":
+                                update_capsule.sync_for(deliverable)
+                            attempts.append({**ordinal, "dispatch_id": run_id, "profile": prof["name"],
+                                             "argv_sha256": _sha256_str(json.dumps(repair_argv)), "started_at": r_started,
+                                             "ended_at": r_ended, "exit_code": 0, "duration_s": round(time.time() - r_t0, 1),
+                                             "report_sha256": _sha256_path(deliverable),
+                                             "resumed_session_id": repair_sid, "repair": True,
+                                             "usage": r_usage if r_usage is not None else usage})
+                            return "", attempts, True
+                        attempts.append({**ordinal, "dispatch_id": run_id, "profile": prof["name"],
+                                         "argv_sha256": _sha256_str(json.dumps(repair_argv)), "started_at": r_started,
+                                         "ended_at": r_ended, "exit_code": r_proc.returncode, "failure_code": r_code,
+                                         "duration_s": round(time.time() - r_t0, 1),
+                                         "detail": ("；".join(r_reasons) or (r_proc.stderr or ""))[-400:],
+                                         "resumed_session_id": repair_sid, "repair": True,
+                                         "usage": r_usage if r_usage is not None else "unknown"})
+                    except subprocess.TimeoutExpired:
+                        attempts.append({**ordinal, "dispatch_id": run_id, "profile": prof["name"],
+                                         "argv_sha256": _sha256_str(json.dumps(repair_argv)), "started_at": r_started,
+                                         "ended_at": _now_iso(), "failure_code": "TIMEOUT", "timeout": True,
+                                         "duration_s": round(time.time() - r_t0, 1),
+                                         "resumed_session_id": repair_sid, "repair": True, "usage": "unknown"})
             codes.add(code)
         except subprocess.TimeoutExpired:
             # 超时拿不到用量：写 "unknown"（AC-8），时长照记——failed 段的机时由它构成。
@@ -1158,7 +1371,8 @@ def resolve_mode(man: dict[str, Any] | None, config: dict[str, Any], role: str) 
 
 # ---------------------------------------------------------------- 主流程
 
-def run_assignment_result(cwd: Path, assignment_id: str, prompt: str, ack: str | None, owner: str) -> dict[str, Any]:
+def run_assignment_result(cwd: Path, assignment_id: str, prompt: str, ack: str | None, owner: str,
+                          resume: bool = False) -> dict[str, Any]:
     cwd = cwd.resolve()
     tier, archive, man = find_manifest(cwd)
     if archive is None or man is None:
@@ -1209,12 +1423,15 @@ def run_assignment_result(cwd: Path, assignment_id: str, prompt: str, ack: str |
 
     source = "profile"
     bound = _bind_prompt(prompt, role, deliverable, target_file, cwd)
+    saved_session: tuple[str, str] | None = None
+    if resume and a.get("carrier_session_id") and a.get("carrier_session_profile"):
+        saved_session = (str(a["carrier_session_id"]), str(a["carrier_session_profile"]))
     # T10：角色段由调度自开自结（方案 4.2）。开段在验证前、结段在档案写入后，
     # 中间整段执行链都算在本 dispatch_id 的段里。
     def run_chain(chain_dispatch_id: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         failure, chain_attempts, chain_ok = execute_chain(
             chain, bound, cwd, deliverable, role, dispatch_id=chain_dispatch_id,
-            capsule=seg_capsule)
+            capsule=seg_capsule, resume_session=saved_session)
         return ({"succeeded": chain_ok, "failure_code": failure, "attempts": chain_attempts}, chain_attempts)
 
     chain_result, ended = _run_with_segment(cwd, role, deliverable, seg_capsule, run_chain,
@@ -1223,7 +1440,10 @@ def run_assignment_result(cwd: Path, assignment_id: str, prompt: str, ack: str |
     attempts = chain_result.get("attempts") or []
     failure, succeeded = chain_result["failure_code"], chain_result["succeeded"]
 
-    carrier = next((x["profile"] for x in reversed(attempts) if "failure_code" not in x), "session-local") if succeeded else "session-local"
+    ok_attempt = next((x for x in reversed(attempts) if "failure_code" not in x), None) if succeeded else None
+    carrier = ok_attempt["profile"] if ok_attempt else "session-local"
+    session_id = (ok_attempt.get("usage") or {}).get("session_id") if (ok_attempt and isinstance(ok_attempt.get("usage"), dict)) else None
+    resumed = bool(ok_attempt and ok_attempt.get("resumed_session_id"))
     carrier_ref = _profile_command_text(carrier, config) if carrier != "session-local" else "当前会话 Agent"
     # 档案声明了 target_path 就必须把它绑进回执，否则同一份报告走 run 与 run_direct
     # 两条路径会得到"绑定/未绑定受审对象"两种回执，门禁的 C-03 校验随入口而变。
@@ -1256,6 +1476,9 @@ def run_assignment_result(cwd: Path, assignment_id: str, prompt: str, ack: str |
                     if succeeded:
                         item["status"] = "succeeded"
                         item["deliverable_sha256"] = _sha256_path(deliverable)
+                        if session_id and carrier != "session-local":
+                            item["carrier_session_id"] = session_id
+                            item["carrier_session_profile"] = carrier
                     else:
                         item["status"] = "blocked" if adjudicate(mode, gate, failure)["outcome"] == "blocked" else "failed"
 
@@ -1275,6 +1498,7 @@ def run_assignment_result(cwd: Path, assignment_id: str, prompt: str, ack: str |
                 "selected_preference": next((x.get("preference_number") for x in reversed(attempts) if "failure_code" not in x), None),
                 "carrier": carrier, "carrier_ref": carrier_ref, "carrier_stamped": stamped,
                 "receipt_id": receipt.get("receipt_id") or None, "receipt_signed": receipt.get("mac", "") not in ("", "unsigned"),
+                "session_id": session_id, "resumed": resumed,
                 "deliverable": str(deliverable), "deliverable_sha256": _sha256_path(deliverable), "revision": updated["revision"],
                 "worklog_refs": (worktime or {}).get("worklog_refs") or [], "exit": EXIT_OK}
     verdict = adjudicate(mode, gate, failure)
@@ -1287,7 +1511,16 @@ def run_assignment_result(cwd: Path, assignment_id: str, prompt: str, ack: str |
 
 def run_direct_result(cwd: Path, role: str, prompt: str, out: Path | None, owner: str,
                       target: Path | None = None, verify: str | None = None,
-                      capsule: Path | None = None) -> dict[str, Any]:
+                      capsule: Path | None = None, resume: bool = False,
+                      targets: list[Path] | None = None,
+                      depends_on: list[str] | None = None,
+                      with_capsule_prefix: bool = False,
+                      prompt_file: Path | None = None,
+                      risk_tier: str = "standard",
+                      worktree: bool = False,
+                      cleanup_worktree: bool = False,
+                      readonly_guard: bool = False,
+                      inherit_from: str | None = None) -> dict[str, Any]:
     """直跑模式：第 3 级解析 → 执行 → 判据裁定 → 指派记录由工具落笔。
 
     此前调度一次必须先手写 assignment YAML 并算 target_sha256，而调研/方案类角色根本
@@ -1299,6 +1532,20 @@ def run_direct_result(cwd: Path, role: str, prompt: str, out: Path | None, owner
     代码型（verify）以校验命令退出码为准——"文件存在"对 Builder 毫无意义。
     """
     cwd = cwd.resolve()
+    if risk_tier not in RISK_TIERS:
+        raise UsageError(f"非法 --risk-tier: {risk_tier!r}", f"仅允许 {RISK_TIERS}")
+    if risk_tier == "light" and role in HARD_ROLES:
+        raise UsageError(f"硬门禁角色 {role} 不允许 light 风险分级", "改用 standard 或 hard_gate")
+    if inherit_from and role in HARD_ROLES:
+        raise UsageError(f"硬门禁角色 {role} 严禁跨角色继承上游会话", "去掉 --inherit-from，硬门禁角色仅允许经 --resume 复用自身会话")
+    if inherit_from and resume:
+        raise UsageError("--resume 与 --inherit-from 二选一", "同角色续接用 --resume，跨角色继承用 --inherit-from")
+    if worktree and role not in VERIFY_ROLES:
+        raise UsageError(f"--worktree 只适用于代码型角色 {sorted(VERIFY_ROLES)}，实得 {role}", "去掉 --worktree")
+    if risk_tier == "light":
+        resume = True
+    if risk_tier == "hard_gate":
+        readonly_guard = True
     if verify and role not in VERIFY_ROLES:
         raise UsageError(f"--verify 只适用于 {sorted(VERIFY_ROLES)}，实得 {role}", "去掉 --verify，或改用代码型角色")
     if out is None and role in HARD_ROLES:
@@ -1309,8 +1556,21 @@ def run_direct_result(cwd: Path, role: str, prompt: str, out: Path | None, owner
     target_file = target_file.resolve() if target_file is not None else None
     if target_file is not None and not target_file.exists():
         raise UsageError(f"--target 不存在: {target_file}", "核对 --target 路径（相对 --cwd）")
+    extra_targets: list[Path] = []
+    for raw_t in targets or []:
+        tp = (raw_t if raw_t.is_absolute() else cwd / raw_t).resolve()
+        if not tp.exists():
+            raise UsageError(f"--targets 中文件不存在: {tp}", "核对 --targets 路径（相对 --cwd）")
+        if tp != target_file and tp not in extra_targets:
+            extra_targets.append(tp)
+    all_targets: list[Path] = ([target_file] if target_file is not None else []) + extra_targets
+    if target_file is None and all_targets:
+        target_file = all_targets[0]
+        extra_targets = all_targets[1:]
     config = load_dispatch_config()
     mode, mode_why = resolve_mode(None, config, role)
+    if risk_tier == "hard_gate":
+        mode, mode_why = "strict", "risk_tier=hard_gate 强制 strict"
     gate = "hard" if role in HARD_ROLES else "soft"
     source, chain = _tier3_default_chain(role, config)
 
@@ -1326,15 +1586,70 @@ def run_direct_result(cwd: Path, role: str, prompt: str, out: Path | None, owner
     # 全在同一个 run 级 dispatch_id 内：verify 失败即整次调度失败，写 failed 段。
     # chain 为空（LOCAL_CARRY）不开段（D-7）。
 
+    key = str(deliverable) if deliverable is not None else f"{role}:{verify or ''}:{target_file}"
+    aid = f"{role}-{_sha256_str(key)[:8]}"  # 同一交付物重跑复用同一 ID，禁重编号
+    saved_session = _find_saved_session(cwd, role, aid) if resume else None
+    upstream_session: dict[str, Any] | None = None
+    inherit_skipped_reason: str | None = None
+    effective_prompt = prompt
+    if inherit_from:
+        upstream_session = _find_upstream_session(cwd, inherit_from, config)
+        if not upstream_session.get("session_id"):
+            inherit_skipped_reason = "no_upstream_session"
+            upstream_session = None
+        else:
+            chain_pairs = {(p.get("agent"), p.get("model")) for p in chain if "agent" in p}
+            if upstream_session.get("carrier_pair") not in chain_pairs:
+                inherit_skipped_reason = "carrier_mismatch"
+                upstream_session = None
+            else:
+                up_role = upstream_session.get("role") or "上游角色"
+                effective_prompt = (
+                    f"[角色切换] 上游 {up_role}（{inherit_from}）阶段已冻结，你现在是 {role}，"
+                    f"禁止沿用上一角色动作惯性，严格执行 {role} 职责。\n\n" + prompt
+                )
+
+    capsule_prefix_text = ""
+    prefix_sha256: str | None = None
+    if with_capsule_prefix and seg_capsule is not None and seg_capsule.is_dir():
+        try:
+            from . import build_capsule_context as bcc  # type: ignore # noqa: PLC0415
+        except ImportError:
+            sys.path.insert(0, str(SYSTEM_ROOT / "tools"))
+            import build_capsule_context as bcc  # noqa: PLC0415
+        capsule_prefix_text, prefix_sha256 = bcc.build_prefix_pack(seg_capsule)
+        if not capsule_prefix_text:
+            prefix_sha256 = None
+
+    bound_prompt_sha256: str | None = None
+    wt_repo: Path | None = None
+    wt_root: Path | None = None
+    exec_cwd = cwd
+    if worktree:
+        wt_repo, wt_root, exec_cwd = _create_worktree(cwd, run_dispatch_id)
+
     def run_chain(chain_dispatch_id: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        nonlocal bound_prompt_sha256
         chain_attempts: list[dict[str, Any]] = []
         if chain:
-            bound = _bind_prompt(prompt, role, deliverable, target_file, cwd)
+            bound = _bind_prompt(
+                effective_prompt, role, deliverable, target_file, exec_cwd,
+                extra_targets=extra_targets,
+                capsule_prefix=capsule_prefix_text or None,
+            )
+            bound_prompt_sha256 = _sha256_str(bound)
+            if prompt_file is not None:
+                pf = prompt_file if prompt_file.is_absolute() else (cwd / prompt_file)
+                pf.parent.mkdir(parents=True, exist_ok=True)
+                pf.write_text(bound, encoding="utf-8")
             # 无交付物文件（代码型）：先让外置 CLI 跑完，判据交给 verify
-            chain_target = cwd if deliverable is None else deliverable
-            failure, chain_attempts, succeeded = execute_chain(chain, bound, cwd, chain_target, role,
+            chain_target = exec_cwd if deliverable is None else deliverable
+            failure, chain_attempts, succeeded = execute_chain(chain, bound, exec_cwd, chain_target, role,
                                                               dispatch_id=chain_dispatch_id,
-                                                              capsule=seg_capsule)
+                                                              capsule=seg_capsule,
+                                                              resume_session=saved_session,
+                                                              readonly_guard=readonly_guard,
+                                                              inherit_session=upstream_session)
         else:
             # preferences 为空：配置声明会话内承载，没有外部执行（D-7 不开段）
             failure, succeeded = source, False
@@ -1346,7 +1661,7 @@ def run_direct_result(cwd: Path, role: str, prompt: str, out: Path | None, owner
         # verify 与链是否为空无关：没有外置执行时校验命令仍是唯一的成功判据
         verify_res: dict[str, Any] | None = None
         if verify:
-            verify_res = run_verify(verify, config, cwd, role)
+            verify_res = run_verify(verify, config, exec_cwd, role)
             succeeded = bool(verify_res["passed"])
             failure = "" if succeeded else verify_res["failure_code"]
             chain_attempts.append({"profile": f"verify:{verify}", "argv_sha256": verify_res["argv_sha256"],
@@ -1365,6 +1680,10 @@ def run_direct_result(cwd: Path, role: str, prompt: str, out: Path | None, owner
 
     ok_attempt = next((a for a in reversed(attempts) if "failure_code" not in a and not a["profile"].startswith("verify:")), None)
     carrier = ok_attempt["profile"] if (succeeded and ok_attempt) else "session-local"
+    session_id = (ok_attempt.get("usage") or {}).get("session_id") if (succeeded and ok_attempt and isinstance(ok_attempt.get("usage"), dict)) else None
+    resumed = bool(ok_attempt and ok_attempt.get("resumed_session_id"))
+    parent_session_id = ok_attempt.get("parent_session_id") if (succeeded and ok_attempt) else None
+    forked = bool(ok_attempt and ok_attempt.get("forked"))
     carrier_ref = _profile_command_text(carrier, config) if carrier != "session-local" else "当前会话 Agent"
     fallback_reason = "" if succeeded else _FAILURE_TO_REASON.get(failure, "")
     verdict = {"outcome": "succeeded", "exit": EXIT_OK} if succeeded else adjudicate(mode, gate, failure)
@@ -1391,8 +1710,6 @@ def run_direct_result(cwd: Path, role: str, prompt: str, out: Path | None, owner
         archived = False
         archive_error = None
         if archive is not None:
-            key = str(deliverable) if deliverable is not None else f"{role}:{verify or ''}:{target_file}"
-            aid = f"{role}-{_sha256_str(key)[:8]}"  # 同一交付物重跑复用同一 ID，禁重编号
             store = ManifestStore(archive)
             if store.acquire(owner):
                 def mutate(m: dict[str, Any]) -> None:
@@ -1419,6 +1736,20 @@ def run_direct_result(cwd: Path, role: str, prompt: str, out: Path | None, owner
                         # 依据指纹：依据变了，既有 succeeded 即失效（resolve 会标 stale）
                         rec["target_path"] = os.path.relpath(target_file, archive.parent)
                         rec["target_sha256"] = _receipt_module().target_sha256(target_file)
+                    if all_targets:
+                        rec["target_digests"] = {
+                            os.path.relpath(tp, archive.parent): _receipt_module().target_sha256(tp)
+                            for tp in all_targets
+                        }
+                    # P2 DAG 依赖：显式 --depends-on 与按 deliverable 路径自动推断的上游 assignment_id 合并
+                    inferred_deps: list[str] = list(depends_on or [])
+                    target_rels = {os.path.relpath(tp, archive.parent) for tp in all_targets}
+                    for other in m.get("assignments") or []:
+                        oid = other.get("assignment_id")
+                        if oid and oid != aid and other.get("deliverable") in target_rels and oid not in inferred_deps:
+                            inferred_deps.append(oid)
+                    if inferred_deps:
+                        rec["depends_on"] = inferred_deps
                     if target_file is not None:
                         # 依据指纹随每次执行留痕：assignment 上的 target_* 只反映最新一跳，
                         # 「这版方案当初基于哪份调研」必须在执行记录里查得到。
@@ -1427,6 +1758,11 @@ def run_direct_result(cwd: Path, role: str, prompt: str, out: Path | None, owner
                     rec["attempts"].extend(attempts)
                     if succeeded and deliverable is not None:
                         rec["deliverable_sha256"] = _sha256_path(deliverable)
+                    if succeeded and session_id and carrier != "session-local":
+                        rec["carrier_session_id"] = session_id
+                        rec["carrier_session_profile"] = carrier
+                    if succeeded and parent_session_id:
+                        rec["parent_session_id"] = parent_session_id
                 try:
                     store.update(mutate, owner)
                     archived = True
@@ -1439,6 +1775,12 @@ def run_direct_result(cwd: Path, role: str, prompt: str, out: Path | None, owner
                    "carrier": None if verdict["outcome"] == "aborted" else carrier, "carrier_ref": carrier_ref, "carrier_stamped": stamped,
                    "selected_preference": ok_attempt.get("preference_number") if succeeded and ok_attempt else None,
                    "receipt_id": receipt.get("receipt_id") or None, "receipt_signed": receipt.get("mac", "") not in ("", "unsigned"),
+                   "session_id": session_id, "resumed": resumed,
+                   "parent_session_id": parent_session_id, "forked": forked,
+                   "inherit_skipped_reason": inherit_skipped_reason,
+                   "prefix_sha256": prefix_sha256, "prompt_sha256": bound_prompt_sha256,
+                   "risk_tier": risk_tier,
+                   "worktree_path": str(wt_root) if (wt_root is not None and succeeded and not cleanup_worktree) else None,
                    "deliverable": str(deliverable) if deliverable else None,
                    "target": str(target_file) if target_file else None,
                    "archived": archived, "archive_error": archive_error, "tier": tier, "failure_code": failure or None,
@@ -1454,6 +1796,8 @@ def run_direct_result(cwd: Path, role: str, prompt: str, out: Path | None, owner
         # T11：释放自己的锁（release 只在自己的执行链、结段与档案写入都结束后调用）。
         if deliverable is not None:
             _release_out(deliverable, run_dispatch_id)
+        if wt_repo is not None and wt_root is not None and (not succeeded or cleanup_worktree):
+            _remove_worktree(wt_repo, wt_root)
     return receipt
 
 
@@ -1482,7 +1826,7 @@ def render_run(r: dict[str, Any]) -> str:
         d["verify"] = f"{v['profile']}:{'pass' if v['passed'] else 'fail'}(exit={v.get('exit_code')})"
     lines = [_kv(d, ("outcome", "role", "gate", "mode", "carrier", "selected_preference", "receipt_id")),
              _kv(d, ("deliverable", "failure_code", "fallback_reason", "needs_external_review", "verify", "worklog_refs"))]
-    rest = _kv(d, ("tier", "source", "carrier_stamped", "receipt_signed", "archived", "attempts", "revision", "deliverable_sha256", "target"))
+    rest = _kv(d, ("tier", "source", "carrier_stamped", "receipt_signed", "archived", "attempts", "revision", "deliverable_sha256", "target", "session_id", "resumed", "parent_session_id", "forked", "inherit_skipped_reason"))
     lines += [x for x in (rest,) if x]
     for k in ("reason", "archive_error"):
         if d.get(k):
@@ -1546,25 +1890,50 @@ def _profile_command_text(profile_name: str, config: dict[str, Any]) -> str:
     return " ".join(argv) if argv else profile_name
 
 
-def _bind_prompt(prompt: str, role: str, deliverable: Path | None, target: Path | None, cwd: Path) -> str:
-    """把工具侧才知道的交付约定绑进提示词。
+def extract_handoff_brief(target: Path | None) -> str | None:
+    """从上游交付物的 deliverable-state 围栏提取结构化交接单，供下游冷启动直接消费。"""
+    if target is None or not target.exists():
+        return None
+    state = parse_state_fence(target, STATE_FENCE)
+    if not isinstance(state, dict):
+        return None
+    handoff = state.get("handoff")
+    if not isinstance(handoff, dict) or not handoff:
+        return None
+    labels = (
+        ("key_decisions", "核心决策"),
+        ("rejected_alternatives", "已排除方案"),
+        ("touched_files", "关键文件"),
+        ("open_risks", "未决风险"),
+    )
+    lines: list[str] = []
+    for key, label in labels:
+        items = handoff.get(key)
+        if isinstance(items, list) and items:
+            lines.append(f"- {label}: " + "；".join(str(x) for x in items))
+    if not lines:
+        return None
+    return "[上游交接单]（自动提取自上游 deliverable-state，避免重复探索）：\n" + "\n".join(lines)
 
-    外置 CLI 默认只往 stdout 打印，不绑落盘路径则每次调度都以 NO_VALID_OUTPUT 收场；
-    目录型角色另需状态围栏，否则"目录存在"就成了假门禁。这些约定由工具补，不依赖
-    调用者每次记得写。
+
+def _bind_prompt(prompt: str, role: str, deliverable: Path | None, target: Path | None, cwd: Path,
+                 extra_targets: list[Path] | None = None,
+                 capsule_prefix: str | None = None) -> str:
+    """按「静前动后」把静态上下文与交付约定绑进提示词，最大化前缀 Prompt Cache 命中。
+
+    Layer 1（跨棒/跨轮稳定静态前缀）：胶囊静态前缀包 + 规范契约 + 结构判据 + 状态围栏；
+    Layer 2（本棒目标与交付约定）：输入依据（单/多 target）+ 上游结构化交接单 + 落盘约定；
+    Layer 3（动态任务文本）：本次具体任务指令置尾。
     """
-    parts = [prompt, ""]
-    if target is not None:
-        parts.append(f"[输入依据] 先读取并严格依据该文件：{target}")
-    if deliverable is not None and deliverable.is_file():
-        # 曾写"覆盖写"：外置 Reviewer 为保历史先 cp 出 `_首轮/_二轮` 副本再覆盖，同一事件裂成多份报告
-        parts.append(f"[交付约定] 将本次产出写入：{deliverable}（在既有文件上原地更新，保留原 Front Matter 字段与"
-                     "历史内容，审计报告在轮次记录末尾追加本轮；不得另存副本或归档件，如 _首轮、_二轮、_v2）。")
-    elif deliverable is not None:
-        parts.append(f"[交付约定] 将本次产出写入：{deliverable}（新建文件）。")
-    else:
-        parts.append(f"[交付约定] 在工作目录 {cwd} 内直接改写代码与测试文件；不要只输出到终端。")
-    # 判据要求什么，提示词就得说什么——否则角色因不知情而失败，看起来像模型不行
+    parts: list[str] = []
+    # Layer 1: static shared prefix
+    if capsule_prefix:
+        parts.append(capsule_prefix)
+    parts.append("[规范契约] 遵循工作区简明表达准则：严禁生硬机翻（如夹具/载荷）、时髦黑话与臆想过度兜底；先结论后依据，直陈核心事实与动作。")
+    if ROLE_CRITERIA.get(role, {}).get("schema"):
+        parts.append("[结构判据] 交付物须通过 validate_schema.py：Front Matter 字段合规，且正文含本类型"
+                     "要求的章节（调研四段式并标注带链接的一手信源；方案含边界与替代方案对比；报告含"
+                     "检查对象/证据/结论/未覆盖范围）。")
     fence = ROLE_CRITERIA.get(role, {}).get("fence")
     if fence == STATE_FENCE:
         base = deliverable if deliverable and deliverable.is_dir() else (deliverable.parent if deliverable else cwd)
@@ -1576,11 +1945,25 @@ def _bind_prompt(prompt: str, role: str, deliverable: Path | None, target: Path 
                      '"basis": "AC-1", "evidence": "traced"}], "critical_acks": []}）；'
                      "散文清单不被解析器读取。新报告 Front Matter 用 schema_version: 4 并声明 audit_phase（plan|impl），"
                      "open 问题须带 gate/basis/evidence，evidence=inferred 只能定 Minor，实施主审的 Critical/Major 另带 repro。")
-    if ROLE_CRITERIA.get(role, {}).get("schema"):
-        parts.append("[结构判据] 交付物须通过 validate_schema.py：Front Matter 字段合规，且正文含本类型"
-                     "要求的章节（调研四段式并标注带链接的一手信源；方案含边界与替代方案对比；报告含"
-                     "检查对象/证据/结论/未覆盖范围）。")
-    parts.append("[规范契约] 遵循工作区简明表达准则：严禁生硬机翻（如夹具/载荷）、时髦黑话与臆想过度兜底；先结论后依据，直陈核心事实与动作。")
+    # Layer 2: target & delivery contract
+    targets_all: list[Path] = ([target] if target is not None else []) + [
+        t for t in (extra_targets or []) if t != target
+    ]
+    for tp in targets_all:
+        parts.append(f"[输入依据] 先读取并严格依据该文件：{tp}")
+        brief = extract_handoff_brief(tp)
+        if brief:
+            parts.append(brief)
+    if deliverable is not None and deliverable.is_file():
+        # 曾写"覆盖写"：外置 Reviewer 为保历史先 cp 出 `_首轮/_二轮` 副本再覆盖，同一事件裂成多份报告
+        parts.append(f"[交付约定] 将本次产出写入：{deliverable}（在既有文件上原地更新，保留原 Front Matter 字段与"
+                     "历史内容，审计报告在轮次记录末尾追加本轮；不得另存副本或归档件，如 _首轮、_二轮、_v2）。")
+    elif deliverable is not None:
+        parts.append(f"[交付约定] 将本次产出写入：{deliverable}（新建文件）。")
+    else:
+        parts.append(f"[交付约定] 在工作目录 {cwd} 内直接改写代码与测试文件；不要只输出到终端。")
+    # Layer 3: dynamic task instruction last
+    parts.append(prompt)
     return "\n\n".join(parts)
 
 
@@ -1756,13 +2139,49 @@ def cmd_resolve(cwd: Path) -> dict[str, Any]:
                    "gate": "hard" if a.get("role") in HARD_ROLES else "soft", "mode": f"{mode}（{why}）",
                    "profile": a.get("command_profile")}
             # 依据指纹变了 ⇒ 既有 succeeded 失效：上一棒被改写，这一棒的产出不再对得上
+            direct_stale = False
             if a.get("target_path"):
                 tp = (archive.parent / a["target_path"]).resolve()
                 row["target"] = a["target_path"]
-                row["stale"] = (not tp.exists()) or _receipt_module().target_sha256(tp) != a.get("target_sha256")
+                direct_stale = (not tp.exists()) or _receipt_module().target_sha256(tp) != a.get("target_sha256")
+            if isinstance(a.get("target_digests"), dict) and a["target_digests"]:
+                row.setdefault("target", next(iter(a["target_digests"])))
+                for rel_p, expected_sha in a["target_digests"].items():
+                    tp = (archive.parent / rel_p).resolve()
+                    if (not tp.exists()) or _receipt_module().target_sha256(tp) != expected_sha:
+                        direct_stale = True
+                        break
+            if "target" in row:
+                row["stale"] = direct_stale
+            if a.get("depends_on"):
+                row["depends_on"] = list(a["depends_on"])
             if a.get("verify_profile"):
                 row["verify_profile"] = a["verify_profile"]
             out["assignments"].append(row)
+        # P2 DAG 级联 stale 传播：上游节点 stale ⇒ 下游节点自动标 stale 并记 stale_via
+        rows_by_id = {r["id"]: r for r in out["assignments"] if r.get("id")}
+        deliverable_owner = {
+            a.get("deliverable"): a.get("assignment_id")
+            for a in man.get("assignments", [])
+            if a.get("deliverable") and a.get("assignment_id")
+        }
+        changed = True
+        while changed:
+            changed = False
+            for r in out["assignments"]:
+                if r.get("stale"):
+                    continue
+                deps = list(r.get("depends_on") or [])
+                t_path = r.get("target")
+                if t_path and t_path in deliverable_owner and deliverable_owner[t_path] not in deps:
+                    deps.append(deliverable_owner[t_path])
+                for dep_id in deps:
+                    upstream = rows_by_id.get(dep_id)
+                    if upstream and upstream.get("stale"):
+                        r["stale"] = True
+                        r["stale_via"] = dep_id
+                        changed = True
+                        break
     else:
         # 区分"没有档案"与"档案在、只是还没指派"：直跑能往后者写，前者只出回执
         arch_tier, arch = find_archive_any(cwd)
@@ -1786,7 +2205,7 @@ def render_resolve(out: dict[str, Any], n: int = 20) -> str:
     lines = [_kv(head, tuple(head))]
     for r in (rows or [])[:n]:
         r = {**r, "mode": r["mode"].split("（")[0]}
-        lines.append(_kv(r, ("id", "role", "status", "gate", "mode", "profile", "target", "stale", "verify_profile")))
+        lines.append(_kv(r, ("id", "role", "status", "gate", "mode", "profile", "target", "stale", "stale_via", "verify_profile")))
     lines += [f"error: {e}" for e in errs[:n]]
     lines += [m for m in (_more(len(rows or []), n), _more(len(errs), n)) if m]
     if out.get("note"):
@@ -1814,10 +2233,20 @@ def _main(argv: list[str] | None = None) -> int:
     pu.add_argument("--role", choices=ALL_ROLES, help="直跑：按第 3 级解析该角色，指派记录由本工具落笔（需 --out 或 --verify）")
     pu.add_argument("--out", type=Path, help="直跑模式的交付物路径或目录（相对 --cwd）")
     pu.add_argument("--target", type=Path, help="输入依据（上一棒产出）；记录指纹，依据变更后 resolve 标 stale")
+    pu.add_argument("--targets", type=Path, action="append", help="额外输入依据（可重复），写入 target_digests 并参与 stale 检测")
+    pu.add_argument("--depends-on", action="append", help="上游 assignment_id（可重复），供 resolve 沿 DAG 级联传播 stale")
+    pu.add_argument("--with-capsule-prefix", action="store_true", help="注入胶囊静态前缀包（静前动后，提升跨棒 Prompt Cache 命中）")
+    pu.add_argument("--prompt-file", type=Path, help="将实际发送给外部角色的完整 bound prompt 强绑定落盘到该路径")
+    pu.add_argument("--risk-tier", choices=RISK_TIERS, default="standard", help="风险分级：light（轻量增量，自动续接，禁硬门禁）/ standard / hard_gate（强制 strict 与只读守门）")
+    pu.add_argument("--worktree", action="store_true", help="代码型角色在独立 detached git worktree 内并行隔离执行")
+    pu.add_argument("--cleanup-worktree", action="store_true", help="配合 --worktree：执行完成后自动清理临时 worktree")
+    pu.add_argument("--readonly-guard", action="store_true", help="强制对只读/审计角色启用非交付物越界写检测")
     pu.add_argument("--verify", help="校验 profile 名；给定后成功判据为该命令退出码 0（代码型角色）")
     pu.add_argument("--prompt", help="任务提示词；缺省读 stdin")
     pu.add_argument("--ack", help="问题级豁免引用（hard blocked 时记录；有效性由 check_audit_gate.py 校验）")
     pu.add_argument("--capsule", type=Path, help="活跃胶囊目录：调度成功后自动结算其 open 任务段（工时伴随签署入账）")
+    pu.add_argument("--resume", action="store_true", help="同角色多轮复核/续接：复用档案中已存的 carrier_session_id（仅同角色+同 profile 生效）")
+    pu.add_argument("--inherit-from", help="生产链跨角色会话继承：传入上游 assignment_id（同 agent+model 优先 fork，硬门禁角色禁止）")
     pu.add_argument("--owner", default=os.environ.get("USER", "manager"))
     pt = sub.add_parser("trace", help="查看执行轨迹（命令原文、退出码、耗时）")
     pt.add_argument("-n", type=int, default=20, help="显示最近 N 条")
@@ -1856,8 +2285,14 @@ def _main(argv: list[str] | None = None) -> int:
                                  "去掉 --verify 并给 --out（判据是角色属性；硬门禁角色无交付物即 blocked）")
             if not args.out and args.role in HARD_ROLES:
                 raise UsageError(f"硬门禁角色 {args.role} 必须给 --out 交付物路径", "加 --out <交付物路径>（独立性以产出为证）")
-            return run_direct(args.cwd, args.role, prompt, args.out, args.owner, args.target, args.verify, args.capsule)
-        return run_assignment(args.cwd, args.assignment, prompt, args.ack, args.owner)
+            return run_direct(
+                args.cwd, args.role, prompt, args.out, args.owner,
+                args.target, args.verify, args.capsule, args.resume,
+                args.targets, args.depends_on, args.with_capsule_prefix, args.prompt_file,
+                args.risk_tier, args.worktree, args.cleanup_worktree, args.readonly_guard,
+                args.inherit_from,
+            )
+        return run_assignment(args.cwd, args.assignment, prompt, args.ack, args.owner, args.resume)
     p.print_help()
     return EXIT_USAGE
 

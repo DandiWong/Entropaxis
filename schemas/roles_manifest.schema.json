@@ -73,6 +73,22 @@
             "type": "string",
             "pattern": "^[0-9a-f]{64}$"
           },
+          "target_digests": {
+            "$comment": "多依据指纹映射（相对路径 -> SHA-256），任一依据变更即标 stale。",
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          "depends_on": {
+            "$comment": "上游 assignment_id 依赖列表，供 resolve 沿 DAG 级联传播 stale。",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$"
+            }
+          },
           "deliverable": {
             "type": "string",
             "minLength": 1
@@ -196,6 +212,21 @@
             "$comment": "成功判据 profile（第 3 级 command_profiles 中的一条，不含 {PROMPT}）；退出码 0 即通过。",
             "type": "string",
             "pattern": "^[a-z][a-z0-9-]*$"
+          },
+          "carrier_session_id": {
+            "$comment": "最近一次成功执行返回的外部会话 ID，供同角色多轮 --resume 复用 Prompt Cache。",
+            "type": "string",
+            "minLength": 1
+          },
+          "carrier_session_profile": {
+            "$comment": "签发 carrier_session_id 的 command_profile 标识；仅 profile 与 role 同时匹配时允许续接。",
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]*$"
+          },
+          "parent_session_id": {
+            "$comment": "跨角色 --inherit-from 继承的上游会话 ID（仅限生产链亲和域，硬门禁禁止）。",
+            "type": "string",
+            "minLength": 1
           }
         }
       }

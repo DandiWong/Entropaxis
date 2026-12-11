@@ -35,6 +35,11 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 7200
+            },
+            "affinity_zone": {
+              "$comment": "模型亲和域：production（生产链共享缓存带）或 hard_gate（异厂独立门禁带）；缺省按硬门禁角色自动归类。",
+              "type": "string",
+              "enum": ["production", "hard_gate"]
             }
           }
         }

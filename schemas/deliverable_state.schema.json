@@ -25,6 +25,17 @@
       "$comment": "自检项，人读用；不参与门禁判定——自述不构成证据。",
       "type": "array",
       "items": { "type": "string" }
+    },
+    "handoff": {
+      "$comment": "可选结构化交接单：上一棒退出前把核心决策、排除方案、触达文件与未决风险写进围栏，下一棒自动注入以减少冷启动重读与传话失真。",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "key_decisions": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "rejected_alternatives": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "touched_files": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "open_risks": { "type": "array", "items": { "type": "string", "minLength": 1 } }
+      }
     }
   }
 }

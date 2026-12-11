@@ -385,7 +385,7 @@ class PreferenceContractTests(unittest.TestCase):
         self.assertTrue(rp.semantic_errors(build("Maintainer")))
 
     def test_usage_flags_shared_with_probe(self) -> None:
-        """USAGE_FLAGS 包含四个支持 CLI 且与 _probe_argv 共享旗标前缀。"""
+        """USAGE_FLAGS 包含所有支持 CLI 且与 _probe_argv 共享旗标前缀。"""
         self.assertEqual(
             rp.USAGE_FLAGS,
             {
@@ -393,6 +393,9 @@ class PreferenceContractTests(unittest.TestCase):
                 "codex": ["--json"],
                 "omp": ["--mode", "json"],
                 "pi": ["--mode", "json"],
+                "agy": ["--output-format", "json"],
+                "opencode": ["--format", "json"],
+                "mimo": ["--format", "json"],
             },
         )
         for agent, flags in rp.USAGE_FLAGS.items():
